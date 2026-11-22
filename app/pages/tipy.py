@@ -181,8 +181,11 @@ _selectable_ids = [p.id for p in _all_players if p.team_id not in locked_team_id
 _label_by_id: dict[int, str] = {p.id: f"{_team_name_by_id.get(p.team_id, '?')} · {p.name}" for p in _all_players}
 
 
+_NO_PLAYER_ID = 0  # sentinel: volba "— žádný —" (zrušení nominace)
+
+
 def _player_label(player_id: int | None) -> str:
-    if player_id is None:
+    if player_id is None or player_id == _NO_PLAYER_ID:
         return NO_PLAYER
     if player_id not in _label_by_id:
         p = db.get(Player, player_id)
@@ -198,18 +201,20 @@ def nomination_slot(key_prefix: str, nom: ScorerNomination | None, label: str = 
     nom_player_id = nom.player_id if nom else None
     locked = nom.player.team_id in locked_team_ids if nom else False
 
-    options: list[int | None] = [None] + list(_selectable_ids)
+    options: list[int] = [_NO_PLAYER_ID] + list(_selectable_ids)
     if nom_player_id is not None and nom_player_id not in options:
         options.append(nom_player_id)  # uzamčený nebo mezitím ze soupisky odešlý hráč
 
-    return st.selectbox(
+    chosen = st.selectbox(
         label, options,
-        index=options.index(nom_player_id) if nom_player_id in options else 0,
+        index=options.index(nom_player_id) if nom_player_id in options else None,
         format_func=_player_label,
         key=f"{key_prefix}_gw{gameweek.id}_pick",
         disabled=locked,
-        help="Piš jméno hráče nebo název týmu (např. „Chelsea“) a nabídka se vyfiltruje.",
+        placeholder="🔍 Hledej hráče nebo tým…",
+        help="Piš jméno hráče nebo název týmu (např. „Chelsea“) a nabídka se vyfiltruje. Nominaci zrušíš volbou „— žádný —“.",
     )
+    return chosen if chosen not in (None, _NO_PLAYER_ID) else None
 
 
 NOMINATION_CAPTION = (
