@@ -107,14 +107,31 @@ def _migrate_additive():
     """Přídavné migrace pro sloupce přidané po prvním nasazení."""
     with engine.connect() as conn:
         if _is_sqlite:
-            cols = {row[1] for row in conn.execute(text("PRAGMA table_info(gameweeks)"))}
-            if "reminder_sent_at" not in cols:
+            def cols(table):
+                return {row[1] for row in conn.execute(text(f"PRAGMA table_info({table})"))}
+            if "reminder_sent_at" not in cols("gameweeks"):
                 conn.execute(text("ALTER TABLE gameweeks ADD COLUMN reminder_sent_at DATETIME"))
-            cols = {row[1] for row in conn.execute(text("PRAGMA table_info(players)"))}
-            if "is_active" not in cols:
+            if "is_active" not in cols("players"):
                 conn.execute(text("ALTER TABLE players ADD COLUMN is_active BOOLEAN NOT NULL DEFAULT 1"))
+            if "stats_synced_at" not in cols("fixtures"):
+                conn.execute(text("ALTER TABLE fixtures ADD COLUMN stats_synced_at DATETIME"))
+                _backfill_stats_synced(conn, "datetime(kickoff_at, '+1 day') < datetime('now')")
             conn.commit()
         else:
             conn.execute(text("ALTER TABLE gameweeks ADD COLUMN IF NOT EXISTS reminder_sent_at TIMESTAMP"))
             conn.execute(text("ALTER TABLE players ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE"))
+            had = conn.execute(text(
+                "SELECT 1 FROM information_schema.columns WHERE table_name='fixtures' AND column_name='stats_synced_at'"
+            )).first()
+            if not had:
+                conn.execute(text("ALTER TABLE fixtures ADD COLUMN IF NOT EXISTS stats_synced_at TIMESTAMP"))
+                _backfill_stats_synced(conn, "kickoff_at + interval '1 day' < now()")
             conn.commit()
+
+
+def _backfill_stats_synced(conn, older_than_sql: str) -> None:
+    """Při zavedení sloupce označí už dříve zpracované (starší než den) zápasy za synchronizované,
+    ať se jejich statistiky nestahují znovu."""
+    conn.execute(text(
+        f"UPDATE fixtures SET stats_synced_at = kickoff_at WHERE is_finished AND kickoff_at IS NOT NULL AND {older_than_sql}"
+    ))

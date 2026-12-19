@@ -1,5 +1,8 @@
 """Orchestrace synchronizace s Livesportem: týmy, výsledky, soupisky, střelci."""
-from sqlalchemy.orm import Session
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+
+from sqlalchemy.orm import Session, joinedload
 
 from app.models.models import DataRefreshLog, Fixture, Gameweek, Player, Prediction, ScorerNomination, Team
 from app.providers import livesport_provider as lp
@@ -8,12 +11,16 @@ from app.services.scoring import compute_match_points, compute_scorer_points
 
 def sync_teams(db: Session) -> None:
     """Přiřadí Flashscore external_id/slug našim týmům (jednorázově, idempotentní)."""
+    teams_by_name = {t.name: t for t in db.query(Team).all()}
+    changed = False
     for name, (slug, team_id) in lp.TEAM_IDS.items():
-        team = db.query(Team).filter(Team.name == name).first()
+        team = teams_by_name.get(name)
         if team and (team.external_id != team_id or team.slug != slug):
             team.external_id = team_id
             team.slug = slug
-    db.commit()
+            changed = True
+    if changed:
+        db.commit()
 
 
 def refresh_results(db: Session, day_offsets: range = range(-14, 8)) -> DataRefreshLog:
@@ -32,6 +39,10 @@ def refresh_results(db: Session, day_offsets: range = range(-14, 8)) -> DataRefr
         db.commit()
         return log
 
+    # Všechny zápasy jedním dotazem — dotaz na každý stažený zápas zvlášť by při
+    # vzdálené databázi trval desítky sekund.
+    fixtures_by_teams = {(f.home_team_id, f.away_team_id): f for f in db.query(Fixture).all()}
+
     for m in scraped:
         home_team = teams_by_ext_id.get(m.home_team_ext_id)
         away_team = teams_by_ext_id.get(m.away_team_ext_id)
@@ -39,10 +50,7 @@ def refresh_results(db: Session, day_offsets: range = range(-14, 8)) -> DataRefr
             skipped += 1
             continue
 
-        fixture = db.query(Fixture).filter(
-            Fixture.home_team_id == home_team.id,
-            Fixture.away_team_id == away_team.id,
-        ).first()
+        fixture = fixtures_by_teams.get((home_team.id, away_team.id))
         if not fixture:
             skipped += 1
             continue
@@ -173,43 +181,71 @@ def ensure_squad(db: Session, team: Team) -> list[Player]:
     return active()
 
 
+STATS_RESYNC_WINDOW = timedelta(hours=24)
+
+
+def _needs_stats_sync(fixture: Fixture, now: datetime) -> bool:
+    """Statistiky se stahují jednou po skončení zápasu a pak ještě opakovaně do 24 h od výkopu
+    (opravy gólů/asistencí na Livesportu); starší hotové zápasy se už nehýbou."""
+    if fixture.stats_synced_at is None:
+        return True
+    return fixture.kickoff_at is not None and now - fixture.kickoff_at < STATS_RESYNC_WINDOW
+
+
 def refresh_scorer_stats(db: Session) -> None:
-    """Pro všechny dokončené zápasy s nominacemi dotáhne góly/asistence/nastoupení a přepočítá body."""
-    finished_fixtures = db.query(Fixture).filter(
+    """Pro dokončené zápasy s nominacemi dotáhne góly/asistence/nastoupení a přepočítá body.
+    Stahuje jen zápasy, které to potřebují (viz _needs_stats_sync), a to paralelně."""
+    now = datetime.utcnow()
+    finished = db.query(Fixture).filter(
         Fixture.is_finished == True,  # noqa: E712
         Fixture.external_id.isnot(None),
     ).all()
+    todo = [f for f in finished if _needs_stats_sync(f, now)]
+    if not todo:
+        return
 
-    for fixture in finished_fixtures:
-        nominations = (
-            db.query(ScorerNomination)
-            .join(Player, ScorerNomination.player_id == Player.id)
-            .filter(
-                ScorerNomination.gameweek_id == fixture.gameweek_id,
-                Player.team_id.in_([fixture.home_team_id, fixture.away_team_id]),
-            )
-            .all()
-        )
-        if not nominations:
-            continue
+    noms_by_fixture: dict[int, list[ScorerNomination]] = {}
+    nominations = (
+        db.query(ScorerNomination)
+        .options(joinedload(ScorerNomination.player))
+        .filter(ScorerNomination.gameweek_id.in_({f.gameweek_id for f in todo}))
+        .all()
+    )
+    for fixture in todo:
+        teams = {fixture.home_team_id, fixture.away_team_id}
+        noms_by_fixture[fixture.id] = [
+            n for n in nominations
+            if n.gameweek_id == fixture.gameweek_id and n.player and n.player.team_id in teams
+        ]
 
+    to_fetch = [f for f in todo if noms_by_fixture[f.id]]
+    for fixture in todo:
+        if not noms_by_fixture[fixture.id]:
+            fixture.stats_synced_at = now  # nikdo z nikoho nenominoval — není co stahovat
+
+    def fetch(fixture: Fixture):
         try:
-            events = lp.fetch_match_player_events(fixture.external_id)
+            return lp.fetch_match_player_events(fixture.external_id)
         except Exception:
-            continue
+            return None
 
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(fetch, to_fetch))
+
+    for fixture, events in zip(to_fetch, results):
+        if events is None:
+            continue  # chyba stahování — zkusí se příště, stats_synced_at zůstává
         events_by_ext_id = {k: v for k, v in events.items() if v.get("player_external_id")}
-
-        for nom in nominations:
-            player = db.get(Player, nom.player_id)
-            if not player or not player.external_id:
+        for nom in noms_by_fixture[fixture.id]:
+            if not nom.player.external_id:
                 continue
-            ev = events_by_ext_id.get(player.external_id)
+            ev = events_by_ext_id.get(nom.player.external_id)
             if ev is None:
                 nom.goals, nom.assists, nom.played = 0, 0, False
             else:
                 nom.goals, nom.assists, nom.played = ev["goals"], ev["assists"], ev["played"]
             nom.points = compute_scorer_points(True, nom.goals, nom.assists, nom.played)
+        fixture.stats_synced_at = now
 
     db.commit()
 

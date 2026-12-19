@@ -74,6 +74,7 @@ class Fixture(Base):
     away_score: Mapped[Optional[int]] = mapped_column(Integer)
     is_finished: Mapped[bool] = mapped_column(Boolean, default=False)
     external_id: Mapped[Optional[str]] = mapped_column(String(100), unique=True)
+    stats_synced_at: Mapped[Optional[datetime]] = mapped_column(DateTime)  # kdy se naposledy stáhly statistiky střelců
 
     gameweek: Mapped["Gameweek"] = relationship("Gameweek", back_populates="fixtures")
     home_team: Mapped["Team"] = relationship("Team", foreign_keys=[home_team_id])

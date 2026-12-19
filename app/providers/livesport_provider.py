@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -75,12 +76,25 @@ _INCIDENT_OWN_GOAL = "Vlastní gól"
 _INCIDENT_SUB_IN = "Střídání"
 
 
-def _fetch(path: str) -> str:
+def _fetch(path: str, delay: bool = True) -> str:
     url = f"{_BASE}/{path}"
     resp = requests.get(url, headers=_HEADERS, timeout=15)
     resp.raise_for_status()
-    time.sleep(_REQUEST_DELAY)
+    if delay:
+        time.sleep(_REQUEST_DELAY)
     return resp.text
+
+
+def _fetch_many(paths: list[str], workers: int = 6) -> list[str | Exception]:
+    """Stáhne feedy paralelně (pořadí výsledků odpovídá `paths`). Chyba jednoho
+    požadavku se vrací jako výjimka na jeho místě, ostatní nezablokuje."""
+    def one(path: str):
+        try:
+            return _fetch(path, delay=False)
+        except Exception as e:  # noqa: BLE001
+            return e
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(one, paths))
 
 
 def _fetch_html(url: str) -> str:
@@ -137,10 +151,11 @@ def fetch_pl_matches(day_offsets: range) -> list[ScrapedFixture]:
     a vrátí zápasy Premier League 2026/27 (živé, dokončené i naplánované)."""
     matches: dict[str, ScrapedFixture] = {}
 
-    for day_offset in day_offsets:
-        try:
-            raw = _fetch(f"f_1_{day_offset}_2_cs_1")
-        except Exception:
+    offsets = list(day_offsets)
+    raws = _fetch_many([f"f_1_{day_offset}_2_cs_1" for day_offset in offsets])
+
+    for raw in raws:
+        if isinstance(raw, Exception):
             continue
         records = _parse_feed(raw)
         current_tournament_id = None
@@ -235,10 +250,12 @@ def fetch_match_player_events(match_id: str) -> dict[str, dict]:
     Vrátí pro daný zápas {player_external_id: {name, goals, assists, played}}
     kombinací sestav (df_li_) a incidentů (df_sui_).
     """
-    lineup_raw = _fetch(f"df_li_1_{match_id}")
+    lineup_raw, incidents_raw = _fetch_many([f"df_li_1_{match_id}", f"df_sui_1_{match_id}"], workers=2)
+    for r in (lineup_raw, incidents_raw):
+        if isinstance(r, Exception):
+            raise r
     players = _parse_lineup(lineup_raw)
 
-    incidents_raw = _fetch(f"df_sui_1_{match_id}")
     _apply_incidents(incidents_raw, players)
 
     return players
