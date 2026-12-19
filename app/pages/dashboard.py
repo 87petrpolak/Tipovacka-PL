@@ -5,6 +5,19 @@ from app.services.data_refresh import refresh_results
 from app.services.leaderboard import get_breakdown_rows, get_totals
 from app.state import get_db
 
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_dashboard_data():
+    """Součty + rozpis bodů. Cache je sdílená mezi všemi návštěvníky (data se mění
+    jen při aktualizaci výsledků, ta běží z GitHub Actions co 30 min); bez ní by
+    každé otevření dashboardu platilo za spojení Streamlit Cloud ↔ Supabase."""
+    session = get_db()
+    try:
+        return get_totals(session), get_breakdown_rows(session)
+    finally:
+        session.close()
+
+
 st.title("⚽ Tipovačka PL 2026/27")
 
 db = get_db()
@@ -14,6 +27,7 @@ with col_refresh:
     if st.button("🔄 Aktualizovat data z Livesportu", use_container_width=True):
         with st.spinner("Stahuji nejnovější výsledky…"):
             log = refresh_results(db)
+        load_dashboard_data.clear()
         if log.success:
             st.success(f"Hotovo — aktualizováno {log.records_updated} zápasů.")
         else:
@@ -22,7 +36,7 @@ with col_refresh:
 
 st.divider()
 
-totals = get_totals(db)
+totals, rows = load_dashboard_data()
 ranked = sorted(totals.items(), key=lambda kv: -kv[1])
 
 cols = st.columns(len(ranked)) if ranked else []
@@ -56,7 +70,6 @@ RESULT_STYLE: dict[str, tuple[str, str, str]] = {
     "bez G/A": ("Bez G/A", "#FFC7CE", "#9C0006"),
 }
 
-rows = get_breakdown_rows(db)
 if not rows:
     st.info("Zatím žádné odehrané zápasy — jakmile se odehraje první kolo, zobrazí se tu bodování.")
 else:

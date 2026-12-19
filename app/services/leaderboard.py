@@ -2,7 +2,8 @@
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy.orm import Session
+from sqlalchemy import func
+from sqlalchemy.orm import Session, joinedload
 
 from app.models.models import Fixture, Participant, Player, Prediction, ScorerNomination
 
@@ -22,11 +23,17 @@ class BreakdownRow:
 
 
 def get_totals(db: Session) -> dict[str, float]:
+    """Součty bodů — dva agregační dotazy místo načítání všech řádků."""
     totals = {p.name: 0.0 for p in db.query(Participant).all()}
-    for pred in db.query(Prediction).all():
-        totals[pred.participant.name] = totals.get(pred.participant.name, 0.0) + pred.points
-    for nom in db.query(ScorerNomination).all():
-        totals[nom.participant.name] = totals.get(nom.participant.name, 0.0) + nom.points
+    for model in (Prediction, ScorerNomination):
+        rows = (
+            db.query(Participant.name, func.coalesce(func.sum(model.points), 0.0))
+            .join(model, model.participant_id == Participant.id)
+            .group_by(Participant.name)
+            .all()
+        )
+        for name, pts in rows:
+            totals[name] = totals.get(name, 0.0) + float(pts)
     return totals
 
 
@@ -39,6 +46,12 @@ def get_breakdown_rows(db: Session) -> list[BreakdownRow]:
         db.query(Prediction)
         .join(Fixture, Prediction.fixture_id == Fixture.id)
         .filter(Fixture.is_finished == True)  # noqa: E712
+        .options(
+            joinedload(Prediction.participant),
+            joinedload(Prediction.fixture).joinedload(Fixture.home_team),
+            joinedload(Prediction.fixture).joinedload(Fixture.away_team),
+            joinedload(Prediction.fixture).joinedload(Fixture.gameweek),
+        )
         .all()
     )
     # Podle zápasu dohledáme kontext (čas výkopu, label) i pro nominace střelců —
@@ -64,7 +77,11 @@ def get_breakdown_rows(db: Session) -> list[BreakdownRow]:
 
     nominations = (
         db.query(ScorerNomination)
-        .join(Player, ScorerNomination.player_id == Player.id)
+        .options(
+            joinedload(ScorerNomination.participant),
+            joinedload(ScorerNomination.gameweek),
+            joinedload(ScorerNomination.player),
+        )
         .all()
     )
     for nom in nominations:
